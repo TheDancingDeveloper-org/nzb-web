@@ -12,7 +12,7 @@ use crate::fetch_guard::{
     FetchPolicy, MAX_FETCH_BODY_BYTES, build_fetch_client, read_response_bytes_limited,
     validate_fetch_url_with,
 };
-use crate::nzb_core::config::{AppConfig, RssFeedConfig};
+use crate::nzb_core::config::{AppConfig, RssFeedConfig, normalize_rss_expiry_days};
 use crate::nzb_core::models::{Priority, RssItem};
 
 use crate::queue_manager::QueueManager;
@@ -155,7 +155,8 @@ impl RssMonitor {
             info!(pruned, "Pruned old RSS items");
         }
 
-        if let Some(days) = cfg.general.rss_downloaded_item_expiry_days {
+        let expiry_days = normalize_rss_expiry_days(cfg.general.rss_downloaded_item_expiry_days);
+        if let Some(days) = expiry_days {
             let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
             if let Ok(expired) = self.queue_manager.rss_items_expire_downloaded(&cutoff)
                 && expired > 0
@@ -318,6 +319,20 @@ impl RssMonitor {
                         .rss_item_mark_downloaded(&p.item.id, category.as_deref());
                     info!(title = %p.title, "RSS item enqueued successfully");
                 }
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<crate::nzb_core::NzbError>(),
+                        Some(crate::nzb_core::NzbError::DuplicateNzb(_))
+                    ) =>
+                {
+                    // Refused by the duplicate policy: the queue or history
+                    // already holds this release, so mark the item handled
+                    // rather than fetching and refusing it on every poll.
+                    let _ = self
+                        .queue_manager
+                        .rss_item_mark_downloaded(&p.item.id, category.as_deref());
+                    info!(title = %p.title, error = %e, "RSS item skipped as a duplicate");
+                }
                 Err(e) => {
                     warn!(title = %p.title, error = %e, "Failed to enqueue RSS item");
                 }
@@ -446,7 +461,7 @@ impl RssMonitor {
 
 /// How long the monitor sleeps when no feed is due sooner; also the cadence
 /// of RSS item history maintenance.
-const IDLE_INTERVAL: Duration = Duration::from_secs(900);
+const IDLE_INTERVAL: Duration = Duration::from_mins(15);
 
 /// Smallest accepted `poll_interval_secs`. The API rejects anything lower,
 /// and the monitor clamps lower values from existing or hand-edited configs
@@ -701,6 +716,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skip_policy_marks_a_duplicate_feed_item_handled_without_queueing_it() {
+        const RELEASE_NZB: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p@example.com" date="1234567890" subject="show.rar (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="100" number="1">existing-1@example.com</segment></segments>
+  </file>
+</nzb>"#;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (monitor, queue_manager, feed) = monitor_with_local_feed(temp.path().into()).await;
+        // A job with the feed item's title is already queued.
+        let mut existing = crate::nzb_core::nzb_parser::parse_nzb("Show.S01E01.1080p", RELEASE_NZB)
+            .expect("parse");
+        existing.work_dir = temp.path().join("incomplete").join(&existing.id);
+        existing.output_dir = queue_manager
+            .output_dir_for(&existing.category, &existing.name)
+            .expect("output dir");
+        queue_manager
+            .add_job(existing, None)
+            .expect("admit existing");
+        queue_manager.set_duplicate_policy(crate::nzb_core::config::DuplicatePolicy::Skip);
+        queue_manager
+            .rss_rule_insert(&rule(Vec::new()))
+            .expect("insert rule");
+
+        monitor.check_feed(&feed).await.expect("feed check");
+
+        assert_eq!(queue_manager.get_jobs().len(), 1);
+        assert!(
+            queue_manager
+                .rss_item_get("new-item")
+                .expect("database query")
+                .expect("stored item")
+                .downloaded,
+            "a refused duplicate is handled, not retried on every poll"
+        );
+    }
+
+    #[tokio::test]
     async fn rule_naming_another_feed_does_not_apply() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (monitor, queue_manager, feed) = monitor_with_local_feed(temp.path().into()).await;
@@ -883,7 +937,7 @@ mod tests {
         let refetched_at = requests.recv().await.expect("feed was re-fetched");
         let gap = refetched_at - fetched_at;
         assert!(
-            gap < std::time::Duration::from_secs(120),
+            gap < std::time::Duration::from_mins(2),
             "edited interval took {gap:?} to apply"
         );
 
@@ -894,7 +948,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             })
             .expect("delete feed");
-        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        tokio::time::sleep(std::time::Duration::from_hours(1)).await;
         while let Ok(at) = requests.try_recv() {
             assert!(
                 at <= refetched_at + std::time::Duration::from_secs(1),
@@ -937,10 +991,7 @@ mod tests {
             !schedule.is_due(&slow, at_61),
             "slow feed is not over-polled"
         );
-        assert_eq!(
-            schedule.next_due(&feeds),
-            Some(t0 + Duration::from_secs(60))
-        );
+        assert_eq!(schedule.next_due(&feeds), Some(t0 + Duration::from_mins(1)));
     }
 
     #[test]
@@ -949,11 +1000,11 @@ mod tests {
         let mut feed = schedule_feed("f", "https://example.test/f", 900);
         let mut schedule = FeedSchedule::default();
         schedule.mark_checked(&feed, t0);
-        assert_eq!(schedule.due_at(&feed), Some(t0 + Duration::from_secs(900)));
+        assert_eq!(schedule.due_at(&feed), Some(t0 + Duration::from_mins(15)));
 
         feed.poll_interval_secs = 120;
         schedule.sync(std::slice::from_ref(&feed));
-        assert_eq!(schedule.due_at(&feed), Some(t0 + Duration::from_secs(120)));
+        assert_eq!(schedule.due_at(&feed), Some(t0 + Duration::from_mins(2)));
 
         feed.poll_interval_secs = u64::MAX;
         assert!(

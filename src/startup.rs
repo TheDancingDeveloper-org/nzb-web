@@ -7,6 +7,7 @@ use tracing::{info, warn};
 
 use crate::nzb_core::config::AppConfig;
 use crate::nzb_core::db::Database;
+use crate::nzb_core::overrides::{OverrideSet, OverrideSource, OverrideValue};
 
 use crate::auth::{CredentialStore, TokenStore};
 use crate::log_buffer::LogBuffer;
@@ -37,13 +38,105 @@ fn sanitize_loaded_config(config: &mut AppConfig) {
     }
 }
 
-fn env_flag_enabled(name: &str) -> Option<bool> {
-    std::env::var(name).ok().map(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+fn flag_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Build the overrides in force for this process from the startup values
+/// and from the environment (`env` reads one variable).
+///
+/// A value given to a startup field is labelled `env:NAME` when its variable
+/// is set, because the CLI reads the variable itself, and `cli` otherwise.
+/// Values from a desktop shell are labelled `desktop`.
+pub fn build_overrides(
+    listen_addr: Option<&str>,
+    port: Option<u16>,
+    data_dir: Option<&Path>,
+    from_desktop: bool,
+    env: impl Fn(&str) -> Option<String>,
+) -> OverrideSet {
+    let mut set = OverrideSet::default();
+    let startup_source = |name: &'static str| {
+        if from_desktop {
+            OverrideSource::Desktop
+        } else if env(name).is_some() {
+            OverrideSource::Env(name)
+        } else {
+            OverrideSource::Cli
+        }
+    };
+    if let Some(addr) = listen_addr {
+        let source = startup_source("RUSTNZB_LISTEN_ADDR");
+        set.set(OverrideValue::ListenAddr(addr.to_string()), source);
+    }
+    if let Some(port) = port {
+        let source = startup_source("RUSTNZB_PORT");
+        set.set(OverrideValue::Port(port), source);
+    }
+    if let Some(dir) = data_dir {
+        let source = startup_source("RUSTNZB_DATA_DIR");
+        set.set(OverrideValue::DataDir(dir.to_path_buf()), source);
+    }
+
+    let flag = |name: &'static str| env(name).map(|v| (name, flag_value(&v)));
+    let text = |name: &'static str| env(name).map(|v| (name, v));
+    let env_source = |name: &'static str| OverrideSource::Env(name);
+
+    if let Some((name, val)) = flag("OTEL_ENABLED") {
+        set.set(OverrideValue::OtelEnabled(val), env_source(name));
+    }
+    if let Some((name, val)) = text("OTEL_EXPORTER_OTLP_ENDPOINT") {
+        set.set(OverrideValue::OtelEndpoint(val), env_source(name));
+    }
+    if let Some((name, val)) = flag("OTEL_LOGS_ENABLED") {
+        set.set(OverrideValue::OtelLogsEnabled(val), env_source(name));
+    }
+    if let Some((name, val)) = text("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") {
+        set.set(OverrideValue::OtelLogsEndpoint(val), env_source(name));
+    }
+    if let Some((name, val)) = flag("OTEL_METRICS_ENABLED") {
+        set.set(OverrideValue::OtelMetricsEnabled(val), env_source(name));
+    }
+    if let Some((name, val)) = text("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") {
+        set.set(OverrideValue::OtelMetricsEndpoint(val), env_source(name));
+    }
+    if let Some((name, val)) = text("OTEL_SERVICE_NAME") {
+        set.set(OverrideValue::OtelServiceName(val), env_source(name));
+    }
+
+    // DAV is only forced on: a falsy variable leaves the file's choice alone.
+    for name in ["RUSTNZB_DAV_ENABLED", "ENABLE_DAV"] {
+        if flag(name).is_some_and(|(_, on)| on) {
+            set.set(OverrideValue::DavEnabled(true), env_source(name));
+            break;
+        }
+    }
+    set
+}
+
+/// Fold generic `RUSTNZB__SECTION__KEY` variables into `set`.
+///
+/// `names` is every environment name to consider (production passes
+/// `std::env::vars`). Unknown, mistyped and list keys are ignored after a
+/// warning. A key already set by the CLI or a legacy variable is left alone.
+pub fn apply_generic_env(set: &mut OverrideSet, vars: impl IntoIterator<Item = (String, String)>) {
+    use crate::nzb_core::overrides::generic_env_override;
+    for (name, value) in vars {
+        match generic_env_override(&name, &value) {
+            Ok(Some(parsed)) => {
+                if set.get(parsed.key()).is_some() {
+                    continue;
+                }
+                let source_name: &'static str = Box::leak(name.into_boxed_str());
+                set.set(parsed, OverrideSource::Env(source_name));
+            }
+            Ok(None) => {}
+            Err(message) => warn!("{message}"),
+        }
+    }
 }
 
 /// Create a data directory (e.g. `data_dir`/`incomplete_dir`/`complete_dir`), attaching
@@ -91,6 +184,9 @@ pub struct StartupConfig {
     pub data_dir: Option<PathBuf>,
     /// Log level filter string (e.g. "info", "debug").
     pub log_level: Option<String>,
+    /// Set by the desktop shell, whose listen address and data directory are
+    /// fixed by the shell rather than by the user. Labels them `desktop`.
+    pub from_desktop_shell: bool,
 }
 
 /// Result of engine initialization — everything needed to run the server.
@@ -105,91 +201,68 @@ pub struct StartupResult {
 
 /// Exclusive lock on `<data_dir>/rustnzb.lock` ensuring only one rustnzb
 /// instance uses a given data directory at a time. Released on drop.
+///
+/// Uses the std file lock (`flock` on Unix, `LockFileEx` on Windows): it
+/// excludes other rustnzb instances, but other programs can still open the file.
 pub struct InstanceLock {
-    #[cfg(unix)]
-    _file: std::fs::File,
-    #[cfg(windows)]
-    _file: std::fs::File,
+    file: std::fs::File,
 }
 
-#[cfg(unix)]
 impl InstanceLock {
     fn acquire(data_dir: &Path) -> anyhow::Result<Self> {
-        use std::os::unix::io::AsRawFd;
-
-        let file = open_lock_options()
-            .open(lock_path(data_dir))
-            .with_context(|| format!("failed to open {}", lock_path(data_dir).display()))?;
-        let fd = file.as_raw_fd();
-        let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-        if ret != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
-                anyhow::bail!(
-                    "another rustnzb instance is using {}; stop it or choose a different data_dir",
-                    data_dir.display()
-                );
-            }
-            return Err(err).context(format!("failed to lock {}", lock_path(data_dir).display()));
-        }
-        Ok(Self { _file: file })
-    }
-}
-
-#[cfg(windows)]
-impl InstanceLock {
-    fn acquire(data_dir: &Path) -> anyhow::Result<Self> {
-        use std::os::windows::fs::OpenOptionsExt;
-
-        // share_mode(0) denies all sharing: a second open fails outright.
+        let path = lock_path(data_dir);
+        // Deliberately no truncate: the lock file's contents are irrelevant and
+        // truncating would churn the file on every start.
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
-            .share_mode(0)
-            .open(lock_path(data_dir))
+            .truncate(false)
+            .open(&path)
             .map_err(|err| {
-                if err.raw_os_error() == Some(32) {
-                    anyhow::anyhow!(
-                        "another rustnzb instance is using {}; stop it or choose a different data_dir",
-                        data_dir.display()
-                    )
+                if is_sharing_violation(&err) {
+                    already_running(data_dir)
                 } else {
-                    anyhow::Error::new(err).context(format!(
-                        "failed to lock {}",
-                        lock_path(data_dir).display()
-                    ))
+                    anyhow::Error::new(err).context(format!("failed to open {}", path.display()))
                 }
             })?;
-        Ok(Self { _file: file })
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(already_running(data_dir)),
+            Err(std::fs::TryLockError::Error(err)) => {
+                Err(err).context(format!("failed to lock {}", path.display()))
+            }
+        }
     }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Unlock explicitly rather than relying on close: a duplicated handle
+        // (e.g. in a child between fork and exec) would keep the lock alive,
+        // and Windows does not promise a prompt release on close.
+        if let Err(err) = self.file.unlock() {
+            warn!(error = %err, "failed to release the instance lock");
+        }
+    }
+}
+
+fn already_running(data_dir: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "another rustnzb instance is using {}; stop it or choose a different data_dir",
+        data_dir.display()
+    )
+}
+
+/// Releases that predate the std file lock open the lock file on Windows with
+/// no sharing, so one that is still running fails our open, not our lock.
+fn is_sharing_violation(err: &std::io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows) && err.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
 }
 
 fn lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join("rustnzb.lock")
-}
-
-fn open_lock_options() -> std::fs::OpenOptions {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true);
-    // Deliberately no truncate: the lock file's contents are irrelevant and
-    // truncating would churn the file on every start.
-    options
-}
-
-#[cfg(unix)]
-impl Drop for InstanceLock {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-#[cfg(windows)]
-impl Drop for InstanceLock {
-    fn drop(&mut self) {
-        // Closing the file handle releases the exclusive share.
-    }
 }
 
 /// Acquire the single-instance lock for `data_dir`.
@@ -211,42 +284,35 @@ pub async fn initialize(
     log_buffer: Option<LogBuffer>,
 ) -> anyhow::Result<StartupResult> {
     let config_path = startup.config_path;
-    let mut config = AppConfig::load(&config_path)?;
-    sanitize_loaded_config(&mut config);
-
-    // Apply overrides
-    if let Some(addr) = startup.listen_addr {
-        config.general.listen_addr = addr;
-    }
-    if let Some(port) = startup.port {
-        config.general.port = port;
-    }
-    if let Some(data_dir) = startup.data_dir {
-        config.general.data_dir = data_dir;
+    let mut file = AppConfig::load(&config_path)?;
+    sanitize_loaded_config(&mut file);
+    let problems = file.validate();
+    if !problems.is_empty() {
+        anyhow::bail!(
+            "invalid config {}:\n  - {}",
+            config_path.display(),
+            problems.join("\n  - ")
+        );
     }
 
-    // Apply env var overrides for OpenTelemetry
-    if let Some(val) = env_flag_enabled("OTEL_ENABLED") {
-        config.otel.enabled = val;
-    }
-    if let Ok(val) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
-        config.otel.endpoint = val;
-    }
-    if let Some(val) = env_flag_enabled("OTEL_LOGS_ENABLED") {
-        config.otel.logs_enabled = Some(val);
-    }
-    if let Ok(val) = std::env::var("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") {
-        config.otel.logs_endpoint = Some(val);
-    }
-    if let Some(val) = env_flag_enabled("OTEL_METRICS_ENABLED") {
-        config.otel.metrics_enabled = Some(val);
-    }
-    if let Ok(val) = std::env::var("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") {
-        config.otel.metrics_endpoint = Some(val);
-    }
-    if let Ok(val) = std::env::var("OTEL_SERVICE_NAME") {
-        config.otel.service_name = val;
-    }
+    // The file layer is what gets saved. Overrides from the command line,
+    // the environment and the desktop shell apply on top of it, for this
+    // process only.
+    let mut overrides = build_overrides(
+        startup.listen_addr.as_deref(),
+        startup.port,
+        startup.data_dir.as_deref(),
+        startup.from_desktop_shell,
+        |name| std::env::var(name).ok(),
+    );
+    apply_generic_env(
+        &mut overrides,
+        std::env::vars().filter(|(name, _)| name.starts_with("RUSTNZB__")),
+    );
+    let config = overrides.overlay(&file);
+    let managed = crate::nzb_core::overrides::config_managed(
+        std::env::var("RUSTNZB_CONFIG_MANAGED").ok().as_deref(),
+    );
 
     warn_unsafe_categories(&config);
 
@@ -294,6 +360,7 @@ pub async fn initialize(
     // Set history retention (the setter folds 0 into "keep all").
     queue_manager.set_history_retention(config.general.history_retention);
     queue_manager.set_auto_sort_remaining_pct(config.general.auto_sort_remaining_pct);
+    queue_manager.set_duplicate_policy(config.general.duplicate_policy);
     queue_manager.set_postproc_scripts(
         config.general.scripts_dir.clone(),
         config.general.script_success.clone(),
@@ -301,6 +368,12 @@ pub async fn initialize(
         config.general.script_timeout_secs,
         config.general.script_max_output_bytes,
     );
+    queue_manager.set_password_file(config.general.password_file.clone());
+    queue_manager.set_encrypted_action(config.general.encrypted_action);
+    queue_manager.set_notifications(&config.notifications);
+    queue_manager.set_queue_complete_persist(config.general.queue_complete_pers);
+    queue_manager.set_defer_par2_volumes(config.par2.defer_volumes);
+    queue_manager.set_trust_inflight_verify(config.par2.trust_inflight_verify);
 
     // Restore any in-progress jobs from the database
     if let Err(e) = queue_manager.restore_from_db() {
@@ -324,7 +397,15 @@ pub async fn initialize(
     let credential_store = Arc::new(CredentialStore::new(config.general.data_dir.clone()));
     let token_store = Arc::new(TokenStore::new());
 
-    if credential_store.has_credentials() {
+    if config.general.auth_method == crate::nzb_core::config::WebAuthMethod::Optional
+        && !credential_store.has_credentials()
+    {
+        warn!(
+            inet_exposure = config.general.inet_exposure,
+            "The web login is optional and no password is set: admitted clients get full \
+             access to the web UI and native API without logging in"
+        );
+    } else if credential_store.has_credentials() {
         info!("Authentication enabled (credentials configured)");
     } else {
         info!("Authentication not yet configured; first-boot setup required");
@@ -336,26 +417,41 @@ pub async fn initialize(
     let shared_config = Arc::new(ArcSwap::new(Arc::new(config)));
 
     // Build shared application state
-    let state = Arc::new(AppState::new(
-        Arc::clone(&shared_config),
-        config_path,
-        Arc::clone(&queue_manager),
-        log_buffer.clone(),
-        token_store,
-        credential_store,
-    ));
+    let state = Arc::new(
+        AppState::new(
+            Arc::clone(&shared_config),
+            config_path,
+            Arc::clone(&queue_manager),
+            log_buffer.clone(),
+            token_store,
+            credential_store,
+        )
+        .with_overrides(file, overrides)
+        .set_config_managed(managed),
+    );
 
     // Always start the RSS monitor so feeds added later via the API are polled.
     // Every committed config change wakes it, so a new or re-enabled feed is
     // checked promptly instead of after the monitor's current sleep.
     let data_dir_for_rss = shared_config.load().general.data_dir.clone();
     let monitor = crate::rss_monitor::RssMonitor::new(
-        shared_config,
+        Arc::clone(&shared_config),
         Arc::clone(&queue_manager),
         data_dir_for_rss,
     )
     .with_wake(Arc::clone(&state.rss_monitor_wake));
     tokio::spawn(async move { monitor.run().await });
+
+    // Apply the schedule once before serving, then keep it up to date. The
+    // monitor owns its own config handle so a rule edit is picked up on the
+    // next tick even if the wake is missed.
+    let schedule_config = shared_config.clone();
+    let schedule_monitor = crate::schedule_monitor::ScheduleMonitor::new(
+        schedule_config,
+        Arc::clone(&state.queue_manager),
+    )
+    .with_wake(Arc::clone(&state.schedule_wake));
+    tokio::spawn(async move { schedule_monitor.run().await });
 
     Ok(StartupResult {
         state,
@@ -440,23 +536,267 @@ mod tests {
         acquire_instance_lock(&data_dir).unwrap();
     }
 
-    /// Desktop `start_engine` moves `StartupResult.instance_lock` into process
-    /// state and then drops the rest of the result. The moved lock must still
-    /// exclude a second instance until that owner drops it.
+    const LOCK_CHILD_DIR: &str = "RUSTNZB_TEST_LOCK_CHILD_DIR";
+
+    /// Not a test on its own: the process that `spawn_lock_child` re-executes.
+    /// Reports the outcome on stderr and, if it got the lock, holds it until
+    /// stdin closes.
     #[test]
-    fn moved_instance_lock_still_excludes_a_second_instance() {
+    fn instance_lock_child_process() {
+        use std::io::Read;
+
+        let Some(dir) = std::env::var_os(LOCK_CHILD_DIR) else {
+            return;
+        };
+        match acquire_instance_lock(std::path::Path::new(&dir)) {
+            Ok(_lock) => {
+                eprintln!("LOCK-CHILD acquired");
+                let _ = std::io::stdin().read_to_end(&mut Vec::new());
+            }
+            Err(err) => eprintln!("LOCK-CHILD {err:?}"),
+        }
+    }
+
+    /// Run `acquire_instance_lock` in another process; returns the child and
+    /// the outcome it reported.
+    fn spawn_lock_child(data_dir: &std::path::Path) -> (std::process::Child, String) {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "startup::tests::instance_lock_child_process",
+                "--nocapture",
+            ])
+            .env(LOCK_CHILD_DIR, data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let outcome = std::io::BufReader::new(child.stderr.take().unwrap())
+            .lines()
+            .map(|line| line.unwrap())
+            .find_map(|line| line.strip_prefix("LOCK-CHILD ").map(str::to_owned))
+            .expect("child should report a lock outcome");
+        (child, outcome)
+    }
+
+    #[test]
+    fn instance_lock_excludes_other_processes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let expected = format!(
+            "another rustnzb instance is using {}; stop it or choose a different data_dir",
+            data_dir.display()
+        );
+
+        // Held here: another process is refused with the operator message.
+        let lock = acquire_instance_lock(data_dir).unwrap();
+        let (mut child, outcome) = spawn_lock_child(data_dir);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(outcome, expected);
+
+        // Dropped here: another process gets it, and this one is refused.
+        drop(lock);
+        let (mut child, outcome) = spawn_lock_child(data_dir);
+        assert_eq!(outcome, "acquired");
+        let err = acquire_instance_lock(data_dir).err().expect("child holds");
+        assert_eq!(err.to_string(), expected);
+
+        // Dropped there: the lock is free again.
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        acquire_instance_lock(data_dir).unwrap();
+    }
+
+    /// A crashed instance must not leave the data directory locked. Unix only:
+    /// Windows releases a killed process's locks at an unspecified later time.
+    #[cfg(unix)]
+    #[test]
+    fn killed_instance_releases_its_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut child, outcome) = spawn_lock_child(tmp.path());
+        assert_eq!(outcome, "acquired");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        acquire_instance_lock(tmp.path()).unwrap();
+    }
+
+    /// Releases before the std lock took `flock` (Unix) or denied sharing
+    /// (Windows). Old and new must still exclude each other during an upgrade.
+    #[test]
+    fn excludes_a_release_that_predates_the_std_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+        let old_acquire = || -> std::io::Result<std::fs::File> {
+            let file = options.open(super::lock_path(tmp.path()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                // SAFETY: the descriptor is open for the duration of the call.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(file)
+        };
+
+        let old = old_acquire().unwrap();
+        let err = acquire_instance_lock(tmp.path()).err().expect("old holds");
+        assert!(err.to_string().contains("another rustnzb instance"));
+        // Those releases also unlocked explicitly on Unix, which matters here:
+        // a child another test is spawning may briefly hold a duplicate.
+        #[cfg(unix)]
+        old.unlock().unwrap();
+        drop(old);
+
+        let new = acquire_instance_lock(tmp.path()).unwrap();
+        assert!(old_acquire().is_err());
+        drop(new);
+        old_acquire().unwrap();
+    }
+
+    /// Desktop `start_engine` moves `StartupResult.instance_lock` into process
+    /// state and then drops the rest of the result, whose `state` moves into
+    /// the HTTP task. That partial move is the regression: the lock must keep
+    /// excluding a second instance until its new owner drops it.
+    #[tokio::test]
+    async fn instance_lock_survives_dropping_the_rest_of_the_startup_result() {
+        use std::sync::Arc;
+
+        use arc_swap::ArcSwap;
+
+        use super::StartupResult;
+        use crate::auth::{CredentialStore, TokenStore};
+        use crate::nzb_core::db::Database;
+        use crate::queue_manager::QueueManager;
+        use crate::state::AppState;
+
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
 
-        let lock = acquire_instance_lock(&data_dir).unwrap();
-        let retained = lock;
+        let log_buffer = crate::log_buffer::LogBuffer::default();
+        let queue_manager = QueueManager::new(
+            Vec::new(),
+            Database::open_memory().expect("in-memory database"),
+            data_dir.join("incomplete"),
+            data_dir.join("complete"),
+            log_buffer.clone(),
+            1,
+            Vec::new(),
+            0,
+            0,
+            false,
+            5,
+            false,
+            false,
+            100.0,
+            30,
+        );
+        let state = Arc::new(AppState::new(
+            Arc::new(ArcSwap::from_pointee(AppConfig::default())),
+            tmp.path().join("config.toml"),
+            Arc::clone(&queue_manager),
+            log_buffer.clone(),
+            Arc::new(TokenStore::new()),
+            Arc::new(CredentialStore::new(data_dir.clone())),
+        ));
+        let result = StartupResult {
+            state,
+            queue_manager: Arc::clone(&queue_manager),
+            log_buffer,
+            instance_lock: acquire_instance_lock(&data_dir).unwrap(),
+        };
+
+        // Destructure as the desktop shell does: every field moves out, so
+        // what is dropped below is the rest of the result, not the lock.
+        let StartupResult {
+            state,
+            queue_manager: result_queue_manager,
+            log_buffer,
+            instance_lock,
+        } = result;
+        drop((state, result_queue_manager, log_buffer));
+
         assert!(
             acquire_instance_lock(&data_dir).is_err(),
-            "moving the lock out of StartupResult must not release it"
+            "dropping the rest of StartupResult must not release the moved lock"
         );
-        drop(retained);
+        drop(instance_lock);
         acquire_instance_lock(&data_dir).expect("released on drop");
+    }
+
+    #[test]
+    fn overrides_are_labelled_by_where_they_came_from() {
+        use crate::nzb_core::overrides::{OverrideSource, OverrideValue};
+
+        // The CLI reads RUSTNZB_PORT itself, so a set variable means env wins
+        // the label; with no variable the value came from the flag.
+        let env = |name: &str| (name == "RUSTNZB_PORT").then(|| "8123".to_string());
+        let set = super::build_overrides(Some("0.0.0.0"), Some(8123), None, false, env);
+        assert_eq!(
+            set.get("general.port").unwrap().source,
+            OverrideSource::Env("RUSTNZB_PORT")
+        );
+        assert_eq!(
+            set.get("general.listen_addr").unwrap().source,
+            OverrideSource::Cli
+        );
+        assert!(set.get("general.data_dir").is_none());
+
+        // The desktop shell fixes its own address and data directory.
+        let set = super::build_overrides(
+            Some("127.0.0.1"),
+            None,
+            Some(std::path::Path::new("/desk/data")),
+            true,
+            |_| None,
+        );
+        let listen = set.get("general.listen_addr").unwrap();
+        assert_eq!(listen.value, OverrideValue::ListenAddr("127.0.0.1".into()));
+        assert_eq!(listen.source, OverrideSource::Desktop);
+        assert_eq!(
+            set.get("general.data_dir").unwrap().source,
+            OverrideSource::Desktop
+        );
+    }
+
+    #[test]
+    fn otel_and_dav_environment_become_overrides() {
+        let env = |name: &str| match name {
+            "OTEL_ENABLED" => Some("yes".to_string()),
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => Some("http://collector:4317".to_string()),
+            "OTEL_SERVICE_NAME" => Some("rustnzb-test".to_string()),
+            // A falsy DAV variable leaves the file's choice alone...
+            "RUSTNZB_DAV_ENABLED" => Some("0".to_string()),
+            // ...but the alias forces it on.
+            "ENABLE_DAV" => Some("true".to_string()),
+            _ => None,
+        };
+        let set = super::build_overrides(None, None, None, false, env);
+        let mut config = AppConfig::default();
+        set.apply(&mut config);
+        assert!(config.otel.enabled);
+        assert_eq!(config.otel.endpoint, "http://collector:4317");
+        assert_eq!(config.otel.service_name, "rustnzb-test");
+        assert!(config.dav.enabled);
+        assert_eq!(
+            set.get("dav.enabled").unwrap().source.to_string(),
+            "env:ENABLE_DAV"
+        );
+
+        let falsy = |name: &str| (name == "RUSTNZB_DAV_ENABLED").then(|| "off".to_string());
+        assert!(
+            super::build_overrides(None, None, None, false, falsy)
+                .get("dav.enabled")
+                .is_none()
+        );
     }
 
     #[test]
