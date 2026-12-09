@@ -1,7 +1,8 @@
 [package]
 name = "nzb-web"
-version = "0.4.24"
+version = "0.4.26"
 edition = "2024"
+rust-version = "1.100"
 description = "Usenet download engine: queue management, download orchestration, and background services"
 license = "MIT"
 repository = "https://github.com/TheDancingDeveloper-org/nzb-web"
@@ -11,15 +12,13 @@ default = []
 groups-db = ["nzb-postproc/groups-db"]
 
 [dependencies]
-nzb-nntp = { version = "0.2.26" }
-nzb-decode = { version = "0.1.5" }
-nzb-postproc = { version = "0.2.9" }
-nzb-dispatch = { version = "0.2.9" }
+nzb-nntp = { version = "0.2.27" }
+nzb-decode = { version = "0.1.9" }
+nzb-postproc = { version = "0.2.12" }
+nzb-dispatch = { version = "0.2.11" }
 axum = { version = "0.8", features = ["multipart"] }
 tower = "0.5"
-tower-http = { version = "0.7", features = ["cors", "trace"] }
-utoipa = { version = "5", features = ["axum_extras"] }
-utoipa-swagger-ui = { version = "9", features = ["axum"] }
+utoipa = { version = "6", features = ["axum_extras", "chrono"] }
 http = "1"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -28,12 +27,11 @@ tracing = "0.1"
 opentelemetry = "0.32"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry"] }
 anyhow = "1"
-async-trait = "0.1"
 thiserror = "2"
 parking_lot = "0.12"
 rand = "0.10"
 hex = "0.4"
-base64 = "0.23"
+argon2 = "0.6"
 sha2 = "0.11"
 governor = "0.10"
 arc-swap = "1"
@@ -46,17 +44,14 @@ regex = "1"
 libc = "0.2"
 unicode-normalization = "0.1"
 flate2 = "1"
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 bzip2 = "0.6"
 
-[lints.clippy]
-all = { level = "warn", priority = -1 }
-
-[lints.rust]
-unused = "warn"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3.27.0"
-nzb-nntp = { version = "0.2.26", features = ["test-support"] }
+proptest = "1"
+nzb-nntp = { version = "0.2.27", features = ["test-support"] }
+mock-nntp-server = { version = "0.1.0" }
 yenc-simd = { version = "0.1" }
