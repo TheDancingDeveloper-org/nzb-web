@@ -13,9 +13,13 @@ jobs:
   rust:
     # Dependabot metadata PRs do not consume the self-hosted validation runner.
     if: github.event_name != 'pull_request' || github.event.pull_request.user.type != 'Bot'
-    runs-on: [self-hosted]
+    runs-on: [rust-unpriv]
     steps:
       - uses: actions/checkout@v7
+      - name: Use writable rustup and cargo homes (runner image toolchain dir is read-only)
+        run: |
+          echo "RUSTUP_HOME=$RUNNER_TEMP/rustup" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=$RUNNER_TEMP/cargo" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt,clippy
